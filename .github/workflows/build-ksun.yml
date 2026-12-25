@@ -11,10 +11,14 @@ on:
         description: 'Defconfig name (leave auto to detect)'
         required: true
         default: 'auto'
+      enable_ksu:
+        description: 'Integrate KernelSU-Next (legacy) + Manual Hooks'
+        type: boolean
+        default: true
       remove_oc:
         description: 'Revert GPU (850->680 MHz) & CPU (2401->2301 MHz) OC in source'
         type: boolean
-        default: true
+        default: false
       spoof_bpf_uname:
         description: 'Fake uname for bpfloader/netbpfload/netd ONLY (keep none first)'
         type: choice
@@ -76,15 +80,6 @@ jobs:
           fi
           echo "name=$DEFCONFIG" >> "$GITHUB_OUTPUT"
 
-      - name: Audit existing BPF backports & MediaTek ALPS05247589
-        run: |
-          echo "=== BPF feature check in sashimi source ==="
-          grep -rn "BPF_MAP_TYPE_RINGBUF" include/uapi/linux/bpf.h || echo "No BPF_MAP_TYPE_RINGBUF"
-          grep -rn "bpf_ktime_get_boot_ns" include/uapi/linux/bpf.h || echo "No bpf_ktime_get_boot_ns"
-          grep -rn "netbpfload\|bpfloader" kernel/sys.c || echo "No uname spoof in kernel/sys.c"
-          echo "=== array_map_update_elem() in kernel/bpf/arraymap.c ==="
-          awk '/static int array_map_update_elem/,/^}/' kernel/bpf/arraymap.c
-
       - name: Apply optional custom BPF patch URL
         if: ${{ inputs.bpf_patch_url != '' }}
         run: |
@@ -115,80 +110,13 @@ jobs:
               print(f"Applied root-only BPF loader uname spoof ({ver}) in kernel/sys.c")
           EOF
 
-      - name: Integrate KernelSU-Next (legacy) + Manual Hooks + Android 17 fstat Fix
+      - name: Integrate KernelSU-Next (legacy) + Manual Hooks
+        if: ${{ inputs.enable_ksu }}
         run: |
           curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" | bash -s legacy
-
-          echo "=== Applying automated manual syscall hooks (v1.6) ==="
           curl -fsSL "https://raw.githubusercontent.com/JackA1ltman/NonGKI_Kernel_Build_2nd/mainline/Patches/syscall_hook_patches.sh" -o syscall_hook_patches.sh
           bash syscall_hook_patches.sh
           rm -f syscall_hook_patches.sh
-
-          echo "=== Ensuring Android 17 init.rc fstat hooks in fs/stat.c ==="
-          python3 - <<'EOF'
-          import os, re
-
-          def find_ksu_proto(sym):
-              for root, _, files in os.walk('drivers/kernelsu'):
-                  for fn in files:
-                      if not fn.endswith(('.c', '.h')):
-                          continue
-                      with open(os.path.join(root, fn), 'r', errors='ignore') as f:
-                          content = f.read()
-                      m = re.search(rf'\b((?:int|void)\s+{sym}\s*\([^;{{}}]*\))', content)
-                      if m:
-                          return ' '.join(m.group(1).split())
-              return None
-
-          with open('fs/stat.c', 'r') as f:
-              stat_txt = f.read()
-
-          newfstat_proto = find_ksu_proto('ksu_handle_newfstat_ret')
-          fstat64_proto = find_ksu_proto('ksu_handle_fstat64_ret')
-          print("Found in drivers/kernelsu:", newfstat_proto, "|", fstat64_proto)
-
-          if newfstat_proto and 'ksu_handle_newfstat_ret' not in stat_txt:
-              pat = r'(SYSCALL_DEFINE2\(newfstat,\s*unsigned int,\s*fd,\s*struct stat __user \*,\s*statbuf\)\s*\{.*?)(return error;\s*\})'
-              m = re.search(pat, stat_txt, re.S)
-              if m:
-                  decl = f"#ifdef CONFIG_KSU\nextern {newfstat_proto};\n#endif\n\n"
-                  repl = (
-                      decl
-                      + m.group(1)
-                      + "#ifdef CONFIG_KSU\n\tif (!error)\n\t\tksu_handle_newfstat_ret(&fd, &statbuf);\n#endif\n\t"
-                      + m.group(2)
-                  )
-                  stat_txt = stat_txt[:m.start()] + repl + stat_txt[m.end():]
-                  print("Patched ksu_handle_newfstat_ret into fs/stat.c")
-              else:
-                  print("WARNING: SYSCALL_DEFINE2(newfstat) pattern not matched in fs/stat.c")
-          else:
-              print("ksu_handle_newfstat_ret already present or not exported by KSU.")
-
-          if fstat64_proto and 'ksu_handle_fstat64_ret' not in stat_txt:
-              pat = r'(SYSCALL_DEFINE2\(fstat64,\s*unsigned long,\s*fd,\s*struct stat64 __user \*,\s*statbuf\)\s*\{.*?)(return error;\s*\})'
-              m = re.search(pat, stat_txt, re.S)
-              if m:
-                  decl = f"#ifdef CONFIG_KSU\nextern {fstat64_proto};\n#endif\n\n"
-                  repl = (
-                      decl
-                      + m.group(1)
-                      + "#ifdef CONFIG_KSU\n\tif (!error)\n\t\tksu_handle_fstat64_ret(&fd, &statbuf);\n#endif\n\t"
-                      + m.group(2)
-                  )
-                  stat_txt = stat_txt[:m.start()] + repl + stat_txt[m.end():]
-                  print("Patched ksu_handle_fstat64_ret into fs/stat.c")
-              else:
-                  print("Note: SYSCALL_DEFINE2(fstat64) not found or different signature in fs/stat.c")
-          else:
-              print("ksu_handle_fstat64_ret already present or not exported by KSU.")
-
-          with open('fs/stat.c', 'w') as f:
-              f.write(stat_txt)
-          EOF
-
-          echo "=== Verifying patched KSU hooks ==="
-          grep -rn "ksu_handle_" fs/ kernel/ drivers/input/ || true
 
       - name: Optionally revert GPU & CPU OC in source
         if: ${{ inputs.remove_oc }}
@@ -215,53 +143,31 @@ jobs:
                       print(f"De-OC patched: {path}")
           EOF
 
-      - name: Configure kernel (KSUN Manual Hooks + Android 17 BPF + userfaultfd)
+      - name: Configure kernel
         run: |
           CFG_FILE="arch/arm64/configs/${{ steps.cfg.outputs.name }}"
-          cat <<'EOF' >> "$CFG_FILE"
+          if [ "${{ inputs.enable_ksu }}" = "true" ]; then
+            cat <<'EOF' >> "$CFG_FILE"
           CONFIG_KSU=y
           CONFIG_KSU_MANUAL_HOOK=y
-          CONFIG_USERFAULTFD=y
-          CONFIG_BPF=y
-          CONFIG_BPF_SYSCALL=y
-          CONFIG_BPF_JIT=y
-          CONFIG_BPF_JIT_ALWAYS_ON=y
-          CONFIG_CGROUP_BPF=y
-          CONFIG_NET_CLS_BPF=y
-          CONFIG_NET_ACT_BPF=y
-          CONFIG_NETFILTER_XT_MATCH_BPF=y
-          CONFIG_BPF_EVENTS=y
-          CONFIG_BPF_STREAM_PARSER=y
           EOF
+          fi
 
-      - name: Compile Image.gz
+      - name: Compile Image.gz (LLVM=1 LLVM_IAS=1)
         run: |
           export PATH="/usr/lib/llvm-18/bin:$PATH"
           make -j$(nproc) O=out \
             ARCH=arm64 \
-            CC=clang \
-            LD=ld.lld \
-            AR=llvm-ar \
-            NM=llvm-nm \
-            OBJCOPY=llvm-objcopy \
-            OBJDUMP=llvm-objdump \
-            STRIP=llvm-strip \
+            LLVM=1 \
+            LLVM_IAS=1 \
             CROSS_COMPILE=aarch64-linux-gnu- \
             CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
             ${{ steps.cfg.outputs.name }}
 
-          echo "=== Active KSU / BPF flags in out/.config ==="
-          grep -E '^(# )?(CONFIG_KSU|CONFIG_BPF_SYSCALL|CONFIG_BPF_JIT|CONFIG_CGROUP_BPF|CONFIG_USERFAULTFD)' out/.config || true
-
           make -j$(nproc) O=out \
             ARCH=arm64 \
-            CC=clang \
-            LD=ld.lld \
-            AR=llvm-ar \
-            NM=llvm-nm \
-            OBJCOPY=llvm-objcopy \
-            OBJDUMP=llvm-objdump \
-            STRIP=llvm-strip \
+            LLVM=1 \
+            LLVM_IAS=1 \
             CROSS_COMPILE=aarch64-linux-gnu- \
             CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
             Image.gz
@@ -272,7 +178,7 @@ jobs:
           cp out/arch/arm64/boot/Image.gz AnyKernel3/Image.gz
           cat <<'EOF' > AnyKernel3/anykernel.sh
           properties() { '
-          kernel.string=Sashimi-Blossom-KSUN-NoOC-BPF
+          kernel.string=Sashimi-Blossom-KSUN-BPF
           do.devicecheck=1
           do.modules=0
           do.systemless=1
@@ -297,12 +203,12 @@ jobs:
           write_boot;
           EOF
           cd AnyKernel3
-          zip -r9 ../Sashimi-Blossom-KSUN-NoOC-BPF-AnyKernel3.zip * -x .git README.md '*placeholder'
+          zip -r9 ../Sashimi-Blossom-KSUN-AnyKernel3.zip * -x .git README.md '*placeholder'
 
       - name: Upload flashable AnyKernel3 ZIP
         uses: actions/upload-artifact@v4
         with:
-          name: Sashimi-Blossom-KSUN-NoOC-BPF-AnyKernel3
+          name: Sashimi-Blossom-KSUN-AnyKernel3
           path: |
-            Sashimi-Blossom-KSUN-NoOC-BPF-AnyKernel3.zip
+            Sashimi-Blossom-KSUN-AnyKernel3.zip
             out/arch/arm64/boot/Image.gz
