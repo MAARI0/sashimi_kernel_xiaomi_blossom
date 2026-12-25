@@ -1,0 +1,227 @@
+name: Build Sashimi Blossom Kernel (KernelSU-Next + BPF + NoOC)
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: 'Branch to build'
+        required: true
+        default: 'sashimi'
+      defconfig:
+        description: 'Defconfig name (leave auto to detect)'
+        required: true
+        default: 'auto'
+      remove_oc:
+        description: 'Revert GPU (850->680 MHz) & CPU (2401->2301 MHz) OC in source'
+        type: boolean
+        default: true
+      spoof_bpf_uname:
+        description: 'Fake uname for bpfloader/netbpfload/netd ONLY (keep none first)'
+        type: choice
+        options:
+          - none
+          - '5.4.293'
+          - '5.10.241'
+        default: 'none'
+      bpf_patch_url:
+        description: 'Optional raw .patch URL to apply before building (leave blank if none)'
+        required: false
+        default: ''
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout kernel source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.branch }}
+          fetch-depth: 1
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            bc bison build-essential ccache curl flex git kmod cpio zip zstd \
+            libssl-dev libelf-dev python3 \
+            clang-18 lld-18 llvm-18 \
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
+
+      - name: Detect defconfig
+        id: cfg
+        run: |
+          if [ "${{ inputs.defconfig }}" != "auto" ]; then
+            DEFCONFIG="${{ inputs.defconfig }}"
+          else
+            DEFCONFIG=$(find arch/arm64/configs -maxdepth 2 -type f -name '*blossom*defconfig' | sed 's|^arch/arm64/configs/||' | head -n 1)
+            if [ -z "$DEFCONFIG" ]; then
+              DEFCONFIG=$(find arch/arm64/configs -maxdepth 2 -type f \
+                \( -name '*angelican*defconfig' -o -name '*angelica*defconfig' -o -name '*dandelion*defconfig' -o -name '*mt6765*defconfig' \) \
+                | sed 's|^arch/arm64/configs/||' | head -n 1)
+            fi
+          fi
+          echo "Selected DEFCONFIG=$DEFCONFIG"
+          if [ -z "$DEFCONFIG" ]; then
+            find arch/arm64/configs -maxdepth 2 -type f | sort
+            echo "ERROR: Could not auto-detect defconfig."
+            exit 1
+          fi
+          echo "name=$DEFCONFIG" >> "$GITHUB_OUTPUT"
+
+      - name: Audit existing BPF backports & MediaTek ALPS05247589
+        run: |
+          echo "=== BPF feature check in sashimi source ==="
+          grep -rn "BPF_MAP_TYPE_RINGBUF" include/uapi/linux/bpf.h || echo "No BPF_MAP_TYPE_RINGBUF"
+          grep -rn "bpf_ktime_get_boot_ns" include/uapi/linux/bpf.h || echo "No bpf_ktime_get_boot_ns"
+          grep -rn "netbpfload\|bpfloader" kernel/sys.c || echo "No uname spoof in kernel/sys.c"
+          echo "=== array_map_update_elem() in kernel/bpf/arraymap.c ==="
+          awk '/static int array_map_update_elem/,/^}/' kernel/bpf/arraymap.c
+
+      - name: Apply optional custom BPF patch URL
+        if: ${{ inputs.bpf_patch_url != '' }}
+        run: |
+          curl -fsSL "${{ inputs.bpf_patch_url }}" -o custom_bpf.patch
+          git apply --3way custom_bpf.patch || patch -p1 < custom_bpf.patch
+
+      - name: Optional scoped uname spoof for Android BPF loaders
+        if: ${{ inputs.spoof_bpf_uname != 'none' }}
+        run: |
+          python3 - <<'EOF'
+          ver = "${{ inputs.spoof_bpf_uname }}"
+          with open('kernel/sys.c', 'r') as f:
+              txt = f.read()
+          if 'netbpfload' in txt:
+              print("kernel/sys.c already handles netbpfload; skipping.")
+          else:
+              target = 'memcpy(&tmp, utsname(), sizeof(tmp));'
+              hook = f'''memcpy(&tmp, utsname(), sizeof(tmp));
+          \tif (uid_eq(current_uid(), GLOBAL_ROOT_UID) &&
+          \t    (!strncmp(current->comm, "bpfloader", 9) ||
+          \t     !strncmp(current->comm, "netbpfload", 10) ||
+          \t     !strcmp(current->comm, "netd")))
+          \t\tstrlcpy(tmp.release, "{ver}", sizeof(tmp.release));'''
+              assert target in txt, "Could not find utsname memcpy in kernel/sys.c"
+              txt = txt.replace(target, hook, 1)
+              with open('kernel/sys.c', 'w') as f:
+                  f.write(txt)
+              print(f"Applied root-only BPF loader uname spoof ({ver}) in kernel/sys.c")
+          EOF
+
+      - name: Integrate KernelSU-Next (legacy branch)
+        run: |
+          curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" | bash -s legacy
+
+      - name: Optionally revert GPU & CPU OC in source
+        if: ${{ inputs.remove_oc }}
+        run: |
+          python3 - <<'EOF'
+          import os
+          for root, _, files in os.walk('drivers/misc/mediatek'):
+              for fn in files:
+                  if not fn.endswith(('.c', '.h')):
+                      continue
+                  path = os.path.join(root, fn)
+                  with open(path, 'r', errors='ignore') as f:
+                      txt = f.read()
+                  orig = txt
+                  if '850000' in txt and '690000' in txt and '550000' in txt:
+                      txt = txt.replace('850000, 80000, 67500', '680000, 80000, 87500')
+                      txt = txt.replace('690000, 57000, 67500', '500000, 70000, 87500')
+                      txt = txt.replace('550000, 50200, 67500', '400000, 65000, 87500')
+                  if '2401000' in txt and '2215000' in txt:
+                      txt = txt.replace('2401000', '2301000')
+                  if txt != orig:
+                      with open(path, 'w') as f:
+                          f.write(txt)
+                      print(f"De-OC patched: {path}")
+          EOF
+
+      - name: Configure kernel (KSUN + Android 17 BPF + userfaultfd)
+        run: |
+          CFG_FILE="arch/arm64/configs/${{ steps.cfg.outputs.name }}"
+          cat <<'EOF' >> "$CFG_FILE"
+          CONFIG_KSU=y
+          CONFIG_KPROBES=y
+          CONFIG_KPROBE_EVENTS=y
+          CONFIG_KSU_KPROBE_HOOKS=y
+          CONFIG_USERFAULTFD=y
+          CONFIG_BPF=y
+          CONFIG_BPF_SYSCALL=y
+          CONFIG_BPF_JIT=y
+          CONFIG_BPF_JIT_ALWAYS_ON=y
+          CONFIG_CGROUP_BPF=y
+          CONFIG_NET_CLS_BPF=y
+          CONFIG_NET_ACT_BPF=y
+          CONFIG_NETFILTER_XT_MATCH_BPF=y
+          CONFIG_BPF_EVENTS=y
+          CONFIG_BPF_STREAM_PARSER=y
+          EOF
+
+      - name: Compile Image.gz
+        run: |
+          make -j$(nproc) O=out \
+            ARCH=arm64 \
+            CC=clang-18 \
+            LD=ld.lld-18 \
+            AR=llvm-ar-18 \
+            NM=llvm-nm-18 \
+            OBJCOPY=llvm-objcopy-18 \
+            OBJDUMP=llvm-objdump-18 \
+            STRIP=llvm-strip-18 \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            ${{ steps.cfg.outputs.name }}
+
+          make -j$(nproc) O=out \
+            ARCH=arm64 \
+            CC=clang-18 \
+            LD=ld.lld-18 \
+            AR=llvm-ar-18 \
+            NM=llvm-nm-18 \
+            OBJCOPY=llvm-objcopy-18 \
+            OBJDUMP=llvm-objdump-18 \
+            STRIP=llvm-strip-18 \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            Image.gz
+
+      - name: Package AnyKernel3 ZIP
+        run: |
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git AnyKernel3
+          cp out/arch/arm64/boot/Image.gz AnyKernel3/Image.gz
+          cat <<'EOF' > AnyKernel3/anykernel.sh
+          properties() { '
+          kernel.string=Sashimi-Blossom-KSUN-NoOC-BPF
+          do.devicecheck=1
+          do.modules=0
+          do.systemless=1
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=blossom
+          device.name2=dandelion
+          device.name3=angelica
+          device.name4=angelican
+          device.name5=cattail
+          device.name6=angelicain
+          supported.versions=
+          supported.patchlevels=
+          '; }
+
+          BLOCK=auto;
+          IS_SLOT_DEVICE=0;
+          RAMDISK_COMPRESSION=auto;
+
+          . tools/ak3-core.sh;
+          dump_boot;
+          write_boot;
+          EOF
+          cd AnyKernel3
+          zip -r9 ../Sashimi-Blossom-KSUN-NoOC-BPF-AnyKernel3.zip * -x .git README.md '*placeholder'
+
+      - name: Upload flashable AnyKernel3 ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: Sashimi-Blossom-KSUN-NoOC-BPF-AnyKernel3
+          path: |
+            Sashimi-Blossom-KSUN-NoOC-BPF-AnyKernel3.zip
+            out/arch/arm64/boot/Image.gz
