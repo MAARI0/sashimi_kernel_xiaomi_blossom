@@ -46,6 +46,15 @@ jobs:
             libssl-dev libelf-dev python3 \
             clang-18 lld-18 llvm-18 \
             gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
+          # Expose unversioned clang / ld.lld / llvm-* tools (fixes llvm-ar: not found)
+          echo "/usr/lib/llvm-18/bin" >> "$GITHUB_PATH"
+          for tool in clang ld.lld llvm-ar llvm-nm llvm-objcopy llvm-objdump llvm-strip llvm-readelf llvm-as; do
+            if [ -x "/usr/bin/${tool}-18" ] && [ ! -e "/usr/local/bin/${tool}" ]; then
+              sudo ln -sf "/usr/bin/${tool}-18" "/usr/local/bin/${tool}"
+            fi
+          done
+          export PATH="/usr/lib/llvm-18/bin:$PATH"
+          which clang ld.lld llvm-ar
 
       - name: Detect defconfig
         id: cfg
@@ -110,6 +119,8 @@ jobs:
       - name: Integrate KernelSU-Next (legacy branch)
         run: |
           curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" | bash -s legacy
+          echo "=== KSU hook check lines in drivers/kernelsu/Kbuild ==="
+          grep -n -C 3 "HAVE_KSU_HOOK\|KSU_KPROBES_HOOK\|KSU_MANUAL_HOOK\|KSU_SYSCALL_TABLE_HOOK" drivers/kernelsu/Kbuild || true
 
       - name: Optionally revert GPU & CPU OC in source
         if: ${{ inputs.remove_oc }}
@@ -142,8 +153,9 @@ jobs:
           cat <<'EOF' >> "$CFG_FILE"
           CONFIG_KSU=y
           CONFIG_KPROBES=y
+          CONFIG_KRETPROBES=y
           CONFIG_KPROBE_EVENTS=y
-          CONFIG_KSU_KPROBE_HOOKS=y
+          CONFIG_KSU_KPROBES_HOOK=y
           CONFIG_USERFAULTFD=y
           CONFIG_BPF=y
           CONFIG_BPF_SYSCALL=y
@@ -159,28 +171,32 @@ jobs:
 
       - name: Compile Image.gz
         run: |
+          export PATH="/usr/lib/llvm-18/bin:$PATH"
           make -j$(nproc) O=out \
             ARCH=arm64 \
-            CC=clang-18 \
-            LD=ld.lld-18 \
-            AR=llvm-ar-18 \
-            NM=llvm-nm-18 \
-            OBJCOPY=llvm-objcopy-18 \
-            OBJDUMP=llvm-objdump-18 \
-            STRIP=llvm-strip-18 \
+            CC=clang \
+            LD=ld.lld \
+            AR=llvm-ar \
+            NM=llvm-nm \
+            OBJCOPY=llvm-objcopy \
+            OBJDUMP=llvm-objdump \
+            STRIP=llvm-strip \
             CROSS_COMPILE=aarch64-linux-gnu- \
             CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
             ${{ steps.cfg.outputs.name }}
 
+          echo "=== Active KSU / KPROBES / BPF flags in out/.config ==="
+          grep -E '^(# )?(CONFIG_KSU|CONFIG_KPROBES|CONFIG_KRETPROBES|CONFIG_BPF_SYSCALL|CONFIG_BPF_JIT|CONFIG_CGROUP_BPF|CONFIG_USERFAULTFD)' out/.config || true
+
           make -j$(nproc) O=out \
             ARCH=arm64 \
-            CC=clang-18 \
-            LD=ld.lld-18 \
-            AR=llvm-ar-18 \
-            NM=llvm-nm-18 \
-            OBJCOPY=llvm-objcopy-18 \
-            OBJDUMP=llvm-objdump-18 \
-            STRIP=llvm-strip-18 \
+            CC=clang \
+            LD=ld.lld \
+            AR=llvm-ar \
+            NM=llvm-nm \
+            OBJCOPY=llvm-objcopy \
+            OBJDUMP=llvm-objdump \
+            STRIP=llvm-strip \
             CROSS_COMPILE=aarch64-linux-gnu- \
             CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
             Image.gz
